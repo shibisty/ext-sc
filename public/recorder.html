@@ -83,6 +83,10 @@
       <button class="btn-secondary" id="cancelBtn" data-i18n="recorderCancelBtn">Cancel</button>
       <button class="btn-primary" id="stopBtn" data-i18n="recorderStopBtn" disabled hidden>Stop &amp; Save</button>
     </div>
+    <!-- Only shown while the ffmpeg crop step of an area recording runs:
+         that step re-encodes the whole video and can take longer than the
+         recording did. This ends the wait and saves the uncropped file. -->
+    <button class="btn-secondary" id="skipCropBtn" data-i18n="recorderSkipCrop" style="width:100%;" hidden>Save without cropping</button>
   </div>
   <!-- Must load before recorder.js: this is Firefox's own recording-window
        fallback (no chrome.offscreen/chrome.tabCapture there), so the

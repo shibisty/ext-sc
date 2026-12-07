@@ -26,6 +26,7 @@
   },
   "permissions": [
     "storage",
+    "alarms",
     "downloads",
     "downloads.open",
     "activeTab",

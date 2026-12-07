@@ -3,8 +3,10 @@
 // whether the surface auto-closes after triggering an action — the side
 // panel stays open on purpose.
 
-import { resolveLang, applyI18n, applyTheme, applyDirection, t, SettingsStore, type Lang, type LangPref } from "./i18n.js";
+import { resolveLang, applyI18n, applyTheme, applyA11y, applyDirection, t, SettingsStore, type Lang, type LangPref } from "./i18n.js";
+import { maybeStartOnboarding, syncA11yControls, wireA11yControls, type OnboardingHost } from "./onboarding.js";
 import { requestMicrophone } from "./lib/audio-mix.js";
+import { getVideoBitrate, getPreferredVideoFormat, canRecordMp4InBrowser } from "./lib/video-format.js";
 
 const IS_SIDE_PANEL = document.documentElement.dataset.surface === "sidepanel";
 
@@ -39,6 +41,8 @@ async function init(): Promise<void> {
   applyI18n(document, lang);
   applyDirection(lang);
   applyTheme(settings.theme);
+  applyA11y(settings);
+  syncA11yControls(settings);
 
   (el<HTMLSelectElement>("selTheme")).value = settings.theme;
   (el<HTMLSelectElement>("selLang")).value = settings.lang;
@@ -106,6 +110,14 @@ async function init(): Promise<void> {
   // replacing it) as a fallback for whenever this surface was closed and
   // just reopened, same defense-in-depth style as the rest of this
   // codebase's save/stop handling.
+  // First run: accessibility settings, then the tour (see onboarding.ts).
+  // Not while a recording is running or being saved — whoever opens the
+  // window then is looking for the Stop button, and half the controls the
+  // tour points at are hidden anyway.
+  if (el("btnStopVideo").hidden) {
+    maybeStartOnboarding(onboardingHost).catch((e) => console.error("ScreenRec: onboarding failed to start", e));
+  }
+
   timerHandle = setInterval(refreshRecordingState, 1000);
   window.addEventListener("pagehide", () => {
     if (timerHandle) clearInterval(timerHandle);
@@ -265,21 +277,50 @@ async function loadShortcuts(): Promise<void> {
 }
 
 function activateUiTab(tabName: string): void {
-  const btn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
+  const btn = document.querySelector<HTMLElement>(`.tab-btn[data-tab="${tabName}"]`);
   const panel = document.getElementById(`panel-${tabName}`);
   if (!btn || !panel) return;
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+  // aria-selected + a roving tabindex: the three buttons are one tab stop,
+  // and assistive tech hears which section is the open one.
+  document.querySelectorAll<HTMLElement>(".tab-btn").forEach((b) => {
+    b.classList.remove("active");
+    b.setAttribute("aria-selected", "false");
+    b.tabIndex = -1;
+  });
   document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
   btn.classList.add("active");
+  btn.setAttribute("aria-selected", "true");
+  btn.tabIndex = 0;
   panel.classList.add("active");
 }
 
+const onboardingHost: OnboardingHost = {
+  getLang: () => lang,
+  activateTab: (tab) => activateUiTab(tab),
+};
+
 function wireTabs(): void {
-  document.querySelectorAll<HTMLElement>(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tab = btn.dataset.tab as string;
-      activateUiTab(tab);
-      SettingsStore.set({ lastUiTab: tab as "screenshot" | "video" | "settings" });
+  const tabButtons = Array.from(document.querySelectorAll<HTMLElement>(".tab-btn"));
+  const selectTab = (btn: HTMLElement): void => {
+    const tab = btn.dataset.tab as string;
+    activateUiTab(tab);
+    SettingsStore.set({ lastUiTab: tab as "screenshot" | "video" | "settings" });
+  };
+  tabButtons.forEach((btn, i) => {
+    btn.addEventListener("click", () => selectTab(btn));
+    // Arrow keys / Home / End move between the sections, as in any tab list.
+    btn.addEventListener("keydown", (e) => {
+      const rtl = document.documentElement.dir === "rtl";
+      let next = -1;
+      if (e.key === "ArrowRight") next = i + (rtl ? -1 : 1);
+      else if (e.key === "ArrowLeft") next = i + (rtl ? 1 : -1);
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = tabButtons.length - 1;
+      if (next === -1) return;
+      e.preventDefault();
+      const target = tabButtons[(next + tabButtons.length) % tabButtons.length];
+      selectTab(target);
+      target.focus();
     });
   });
 }
@@ -305,6 +346,15 @@ function updateVideoHint(mode: VideoMode): void {
           : "videoHintAreaPopup"
         : "videoHintTab";
   hintEl.textContent = t(key, lang);
+}
+
+// Says so, right under the setting, when MP4 is chosen in a browser that
+// can't record it — otherwise the WebM that comes out looks like the
+// setting being ignored.
+function updateMp4Hint(): void {
+  const hint = document.getElementById("mp4UnsupportedHint");
+  if (!hint) return;
+  hint.hidden = el<HTMLSelectElement>("selVideoFormat").value !== "mp4" || canRecordMp4InBrowser();
 }
 
 function updateManualCopyVisibility(autoClipboard: boolean): void {
@@ -559,6 +609,10 @@ async function startScreenRecordingWithRelay(audio: boolean, btn: HTMLButtonElem
       type: "RELAY_OFFER",
       sdp: relayPC.localDescription,
       withAudio: audio,
+      // offscreen.ts cannot read chrome.storage itself — see its own
+      // requestedBitrate comment.
+      videoBitsPerSecond: await getVideoBitrate(),
+      preferMp4: (await getPreferredVideoFormat()) === "mp4",
     });
 
     // Stop our local copy of the display stream once relayed — the
@@ -605,6 +659,11 @@ function wireStatePushListener(): void {
 }
 
 function wireSettings(): void {
+  wireA11yControls(document);
+  document.getElementById("btnRestartTour")?.addEventListener("click", () => {
+    maybeStartOnboarding(onboardingHost, true).catch((e) => console.error("ScreenRec: onboarding failed to start", e));
+  });
+
   el<HTMLSelectElement>("selTheme").addEventListener("change", async (e) => {
     const value = (e.target as HTMLSelectElement).value as "light" | "dark" | "auto";
     await SettingsStore.set({ theme: value });
@@ -633,7 +692,9 @@ function wireSettings(): void {
   el<HTMLSelectElement>("selVideoFormat").addEventListener("change", async (e) => {
     const value = (e.target as HTMLSelectElement).value as "webm" | "mp4";
     await SettingsStore.set({ videoFormat: value });
+    updateMp4Hint();
   });
+  updateMp4Hint();
 
   el<HTMLSelectElement>("selScreenshotFormat").addEventListener("change", async (e) => {
     const value = (e.target as HTMLSelectElement).value as "png" | "webp";

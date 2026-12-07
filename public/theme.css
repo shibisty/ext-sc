@@ -31,3 +31,78 @@ html, body {
 * { box-sizing: border-box; }
 
 a { color: var(--accent); }
+
+/* `display` set by a class has the same specificity as the browser's own
+   [hidden] rule, so whichever comes later wins; this makes [hidden] win on
+   every page (app.css used to carry its own copy for the popup only). */
+[hidden] { display: none !important; }
+
+/* ---------- Accessibility (i18n.ts applyA11y() sets these attributes) ----------
+   Shared by every page that links theme.css: popup, side panel,
+   recorder.html, log.html. */
+
+/* Keyboard focus is always clearly visible, whatever the setting. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.action-btn.primary:focus-visible,
+.btn-primary:focus-visible {
+  outline-color: var(--text);
+}
+
+/* Text size. Every size in these stylesheets is in px, so the whole UI is
+   scaled rather than each rule rewritten; the factors match
+   TEXT_SIZE_SCALE in i18n.ts. */
+html[data-a11y-text="large"] { zoom: 1.15; }
+html[data-a11y-text="xlarge"] { zoom: 1.3; }
+
+/* High contrast: text and borders at full strength, no mid-greys. */
+html[data-contrast="high"] {
+  --text: #000000;
+  --text-muted: #1f1f1f;
+  --border: #000000;
+  --panel: #ffffff;
+  --accent: #4322c9;
+  --accent-text: #ffffff;
+  --btn-secondary-bg: #e9e9e9;
+  --input-bg: #ffffff;
+  --danger: #a3001b;
+}
+html[data-contrast="high"][data-theme="dark"] {
+  --bg: #000000;
+  --text: #ffffff;
+  --text-muted: #e6e6e6;
+  --border: #ffffff;
+  --panel: #000000;
+  --accent: #c9bcff;
+  --accent-text: #000000;
+  --btn-secondary-bg: #1c1c1c;
+  --input-bg: #000000;
+  --danger: #ff9a9a;
+}
+html[data-contrast="high"] .action-btn,
+html[data-contrast="high"] select,
+html[data-contrast="high"] .icon-btn,
+html[data-contrast="high"] kbd { border-width: 2px; }
+html[data-contrast="high"] .action-btn.primary { border-color: var(--text); }
+html[data-contrast="high"] .tab-btn.active { border-bottom-width: 3px; }
+html[data-contrast="high"] .hint,
+html[data-contrast="high"] .status { opacity: 1; }
+html[data-contrast="high"] .rec-indicator { color: var(--danger); }
+html[data-contrast="high"] .rec-dot { background: var(--danger); }
+html[data-contrast="high"] .action-btn.stop-btn,
+html[data-contrast="high"] .btn-primary { background: #a3001b; color: #ffffff; }
+html[data-contrast="high"] .action-btn.is-locked { opacity: 0.6; }
+
+/* Reduced motion: nothing blinks, sweeps or slides. Animations jump to
+   their end state instead of being removed, so anything that relies on an
+   animation finishing still ends up where it should. */
+html[data-motion="reduce"] *,
+html[data-motion="reduce"] *::before,
+html[data-motion="reduce"] *::after {
+  animation-duration: 0.001s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001s !important;
+  scroll-behavior: auto !important;
+}

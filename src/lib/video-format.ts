@@ -7,9 +7,26 @@ export const WEBM_CANDIDATES = [
   "video/webm",
 ];
 
+// Order matters, and each entry is here for a reason found by testing real
+// recordings in Chrome:
+//  - `avc3` before `avc1`. Both are H.264; they differ in where the stream's
+//    parameters live. With `avc1` they are written once, up front, so when
+//    the captured picture changes size mid-recording (the window being
+//    resized during tab capture, or WebRTC adapting the resolution of a
+//    relayed screen share) everything after the change decodes as garbage.
+//    `avc3` carries them in the stream and survives the change.
+//  - AAC (`mp4a.40.2`) before Opus: H.264 + AAC is what "an MP4" means to
+//    most players. Builds without an AAC encoder still get H.264, with Opus.
+//  - The bare "video/mp4" last: Chrome fills it in as VP9 + Opus, a valid
+//    MP4 that a good many players refuse to open — a last resort before
+//    WebM, not the first thing to try.
+// ("video/mp4;codecs=h264,aac" used to be listed too; those are not codec
+// strings any browser recognizes, so it could never match.)
 export const MP4_CANDIDATES = [
+  "video/mp4;codecs=avc3.42E01E,mp4a.40.2",
   "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-  "video/mp4;codecs=h264,aac",
+  "video/mp4;codecs=avc3.42E01E,opus",
+  "video/mp4;codecs=avc1.42E01E,opus",
   "video/mp4",
 ];
 
@@ -29,7 +46,7 @@ export const MP4_CANDIDATES = [
 // chunks stayed empty regardless).
 export const WEBM_VIDEO_ONLY_CANDIDATES = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
 
-export const MP4_VIDEO_ONLY_CANDIDATES = ["video/mp4;codecs=avc1.42E01E", "video/mp4;codecs=h264", "video/mp4"];
+export const MP4_VIDEO_ONLY_CANDIDATES = ["video/mp4;codecs=avc3.42E01E", "video/mp4;codecs=avc1.42E01E", "video/mp4"];
 
 // The MediaRecorder.isTypeSupported check is what makes this DOM-dependent;
 // it's taken as a parameter (rather than read from `window.MediaRecorder`
@@ -79,6 +96,15 @@ export function pickSupportedMimeTypeInBrowser(preferMp4: boolean): string | nul
 export function pickSupportedVideoOnlyMimeTypeInBrowser(preferMp4: boolean): string | null {
   if (typeof MediaRecorder === "undefined") return null;
   return pickSupportedVideoOnlyMimeType(preferMp4, (c) => MediaRecorder.isTypeSupported(c));
+}
+
+// Whether this browser can record MP4 at all. Used by the settings UI to say
+// so up front: when it can't, choosing MP4 quietly produces WebM (the
+// fallback in pickSupportedMimeTypeFrom above), which otherwise just looks
+// like the setting being ignored.
+export function canRecordMp4InBrowser(): boolean {
+  if (typeof MediaRecorder === "undefined") return false;
+  return MP4_CANDIDATES.some((c) => MediaRecorder.isTypeSupported(c));
 }
 
 export function extensionForMimeType(mimeType: string | null): "mp4" | "webm" {

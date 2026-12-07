@@ -45,3 +45,12 @@ body {
 @media (min-width: 420px) {
   .panel { padding: 22px 28px; }
 }
+
+/* With the accessibility text size above "Normal" the page is zoomed
+   (theme.css), and a body pinned to exactly one viewport height would then
+   be taller than the panel and scroll inside itself. Let the document
+   scroll instead. */
+html[data-a11y-text="large"] body,
+html[data-a11y-text="xlarge"] body { height: auto; min-height: 100vh; overflow-y: visible; }
+html[data-a11y-text="large"] .app,
+html[data-a11y-text="xlarge"] .app { height: auto; }

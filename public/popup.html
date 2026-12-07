@@ -15,7 +15,7 @@
       </div>
       <div class="header-right">
         <div class="rec-indicator" id="recIndicator" hidden>
-          <span class="rec-dot"></span>
+          <span class="rec-dot" aria-hidden="true"></span>
           <span id="recTime">00:00</span>
           <button class="rec-goto-btn" id="btnGotoTab" hidden data-i18n-title="goToRecordingTab" title="Go to tab">↗</button>
         </div>
@@ -23,24 +23,24 @@
       </div>
     </header>
 
-    <nav class="tabs">
-      <button class="tab-btn active" data-tab="video" data-i18n="tabVideo">Video</button>
-      <button class="tab-btn" data-tab="screenshot" data-i18n="tabScreenshot">Screenshot</button>
-      <button class="tab-btn" data-tab="settings" data-i18n="tabSettings">Settings</button>
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="video" role="tab" id="tab-video" aria-controls="panel-video" data-i18n="tabVideo">Video</button>
+      <button class="tab-btn" data-tab="screenshot" role="tab" id="tab-screenshot" aria-controls="panel-screenshot" data-i18n="tabScreenshot">Screenshot</button>
+      <button class="tab-btn" data-tab="settings" role="tab" id="tab-settings" aria-controls="panel-settings" data-i18n="tabSettings">Settings</button>
     </nav>
 
-    <section class="panel active" id="panel-video">
+    <section class="panel active" id="panel-video" role="tabpanel" aria-labelledby="tab-video">
       <div id="videoModeButtons">
         <button class="action-btn primary" id="btnRecordArea" data-mode="area">
-          <span class="icon">▦</span>
+          <span class="icon" aria-hidden="true">▦</span>
           <span data-i18n="videoModeArea">Selected area of this tab</span>
         </button>
         <button class="action-btn" id="btnRecordTab" data-mode="tab">
-          <span class="icon">⏺</span>
+          <span class="icon" aria-hidden="true">⏺</span>
           <span data-i18n="videoModeTab">This tab (fast, works in background)</span>
         </button>
         <button class="action-btn" id="btnRecordScreen" data-mode="screen">
-          <span class="icon">🖥</span>
+          <span class="icon" aria-hidden="true">🖥</span>
           <span data-i18n="videoModeScreen">Entire screen / another window</span>
         </button>
       </div>
@@ -52,35 +52,62 @@
 
       <button class="action-btn stop-btn" id="btnStopVideo" hidden>
         <span class="fill" aria-hidden="true"></span>
-        <span class="icon">⏹</span>
+        <span class="icon" aria-hidden="true">⏹</span>
         <span data-i18n="videoStop">Stop recording</span>
       </button>
 
       <p class="hint" id="videoHint" data-i18n="videoHintArea">Draws an area selection, then records only that region.</p>
     </section>
 
-    <section class="panel" id="panel-screenshot">
+    <section class="panel" id="panel-screenshot" role="tabpanel" aria-labelledby="tab-screenshot">
       <button class="action-btn primary" id="btnCaptureArea">
-        <span class="icon">▦</span>
+        <span class="icon" aria-hidden="true">▦</span>
         <span data-i18n="screenshotArea">Select area & capture</span>
       </button>
       <button class="action-btn" id="btnCaptureVisible">
-        <span class="icon">📷</span>
+        <span class="icon" aria-hidden="true">📷</span>
         <span data-i18n="screenshotVisible">Capture visible area</span>
       </button>
       <button class="action-btn" id="btnCaptureFullPage">
-        <span class="icon">📜</span>
+        <span class="icon" aria-hidden="true">📜</span>
         <span data-i18n="screenshotFullPage">Capture full page (scroll)</span>
       </button>
       <p class="hint" data-i18n="screenshotHint">PNG will be saved to your Downloads folder.</p>
 
       <button class="action-btn subtle" id="btnCopyLastScreenshot" hidden>
-        <span class="icon">📋</span>
+        <span class="icon" aria-hidden="true">📋</span>
         <span data-i18n="copyLastScreenshot">Copy last screenshot to clipboard</span>
       </button>
     </section>
 
-    <section class="panel" id="panel-settings">
+    <section class="panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
+      <!-- First on purpose: these decide how readable everything below is.
+           The #a11yControls group is also what the first-run welcome screen
+           shows (onboarding.ts clones it), so the two can't drift apart. -->
+      <div class="setting-block" id="a11yBlock">
+        <div class="setting-label" data-i18n="settingsAccessibility">Accessibility</div>
+        <div id="a11yControls" class="a11y-controls">
+          <label class="field-row">
+            <span data-i18n="a11yTextSize">Text size</span>
+            <select data-a11y="textSize">
+              <option value="normal" data-i18n="a11yTextNormal">Normal</option>
+              <option value="large" data-i18n="a11yTextLarge">Large</option>
+              <option value="xlarge" data-i18n="a11yTextXLarge">Extra large</option>
+            </select>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" data-a11y="highContrast" />
+            <span data-i18n="a11yHighContrast">High contrast</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" data-a11y="reduceMotion" />
+            <span data-i18n="a11yReduceMotion">Reduce motion</span>
+          </label>
+          <p class="hint" data-i18n="a11yHint">Your system's contrast and motion settings are respected as well.</p>
+        </div>
+        <button class="action-btn" id="btnRestartTour" data-i18n="tourRestart">Show the intro tour again</button>
+      </div>
+
       <div class="setting-block">
         <div class="setting-label" data-i18n="settingsTheme">Theme</div>
         <select id="selTheme">
@@ -187,6 +214,7 @@
           <option value="webm" data-i18n="videoFormatWebm">WebM (best compatibility)</option>
           <option value="mp4" data-i18n="videoFormatMp4">MP4 (falls back to WebM if unsupported)</option>
         </select>
+        <p class="hint" id="mp4UnsupportedHint" data-i18n="videoFormatMp4Unsupported" hidden>This browser can't record MP4, so recordings will be saved as WebM.</p>
       </div>
 
       <div class="setting-block">

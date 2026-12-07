@@ -4,7 +4,7 @@
 // entries whose file is gone (or whose download record no longer exists)
 // are silently dropped, both from the view and from storage.
 
-import { resolveLang, applyI18n, applyTheme, applyDirection, t, SettingsStore, type Lang, type StringKey } from "./i18n.js";
+import { resolveLang, applyI18n, applyTheme, applyA11y, applyDirection, t, SettingsStore, type Lang, type StringKey } from "./i18n.js";
 
 const ACTIVITY_LOG_KEY = "activityLog";
 
@@ -66,6 +66,7 @@ async function loadAndRender(): Promise<void> {
   applyI18n(document, lang);
   applyDirection(lang);
   applyTheme(settings.theme);
+  applyA11y(settings);
 
   const { [ACTIVITY_LOG_KEY]: entries = [] } = await chrome.storage.local.get<{
     [ACTIVITY_LOG_KEY]: ActivityLogEntry[];
