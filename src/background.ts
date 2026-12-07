@@ -11,10 +11,18 @@
 // all recording state is mirrored into chrome.storage.session, which
 // survives service worker restarts within the same browser session.
 
-import { deleteBlobRecord, getBlobRecord, storeBlobRecord, blobToDataURL, purgeStaleBlobRecords } from "./lib/blob-db.js";
+import {
+  deleteBlobRecord,
+  getBlobRecord,
+  storeBlobRecord,
+  blobToDataURL,
+  purgeStaleBlobRecords,
+  listChunkSessions,
+  deleteRecordingData,
+} from "./lib/blob-db.js";
 import { timestampName } from "./lib/timestamp.js";
 import { isRestrictedUrl } from "./lib/restricted-url.js";
-import { resolveLang, type Lang, type LangPref } from "./i18n.js";
+import { resolveLang, TEXT_SIZE_SCALE, type Lang, type LangPref, type TextSizePref } from "./i18n.js";
 import {
   pickSupportedMimeTypeInBrowser,
   pickSupportedVideoOnlyMimeTypeInBrowser,
@@ -99,6 +107,12 @@ interface RecordingState {
   // resetRecordingState() find and tear that overlay down too, without
   // touching recordingTabId's own meaning at all.
   annotationOverlayTabId: number | null;
+  // Id under which the recording page (offscreen.ts / recorder.ts) is
+  // writing this recording to IndexedDB as it goes — reported by that page
+  // once MediaRecorder has started. Only used to tell "the recording that is
+  // running right now" apart from leftovers of one that died (see
+  // recoverOrphanRecordings()).
+  activeRecId: string | null;
 }
 
 const DEFAULT_STATE: RecordingState = {
@@ -114,6 +128,7 @@ const DEFAULT_STATE: RecordingState = {
   isSelectingArea: false,
   selectingAreaTabId: null,
   annotationOverlayTabId: null,
+  activeRecId: null,
 };
 
 let state: RecordingState = { ...DEFAULT_STATE };
@@ -124,8 +139,43 @@ let state: RecordingState = { ...DEFAULT_STATE };
 // us to catch — nothing would otherwise ever clear "isSaving"/notify the
 // user: the save would just vanish with no trace, no error, no log entry.
 // Keyed by blobId so a result (however late) can cancel its own watchdog.
-const SAVE_WATCHDOG_MS = 20000;
-const pendingSaveWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
+//
+// The timeout is a "no sign of life" limit, not a limit on the whole save:
+// save-helper.html now stays open until the browser has really finished
+// writing the file (it used to close 4 seconds after the download merely
+// STARTED, which was enough for a short clip and not for a long recording),
+// and reports progress about once a second while it waits. Every report
+// re-arms this timer — see the SAVE_RECORDING_PROGRESS handler.
+const SAVE_WATCHDOG_MS = 30000;
+interface PendingSave {
+  timer: ReturnType<typeof setTimeout>;
+  // A save started by recoverOrphanRecordings(), not by the recording that
+  // is (or may be) running now: its outcome must never touch `state`.
+  recovered: boolean;
+}
+const pendingSaveWatchdogs = new Map<string, PendingSave>();
+
+// The ids a save-helper window is working on right now, mirrored into
+// session storage because the in-memory map above is lost whenever the
+// service worker restarts.
+const PENDING_SAVES_KEY = "pendingSaveIds";
+async function getPendingSaveIds(): Promise<string[]> {
+  try {
+    const stored = await chrome.storage.session.get<Record<string, string[]>>([PENDING_SAVES_KEY]);
+    return Array.isArray(stored[PENDING_SAVES_KEY]) ? stored[PENDING_SAVES_KEY] : [];
+  } catch {
+    return [];
+  }
+}
+async function setSavePending(blobId: string, pending: boolean): Promise<void> {
+  const ids = (await getPendingSaveIds()).filter((id) => id !== blobId);
+  if (pending) ids.push(blobId);
+  try {
+    await chrome.storage.session.set({ [PENDING_SAVES_KEY]: ids });
+  } catch (e) {
+    console.error("ScreenRec: failed to persist pending-save list", e);
+  }
+}
 
 // A hard ceiling on recording length exists because, without one, a person
 // has no way to know in advance that a very long recording might fail to
@@ -167,19 +217,71 @@ const pendingSaveWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 // saved, exactly as if the person had clicked Stop themselves.
 const MAX_RECORDING_DURATION_MS = 20 * 60 * 1000;
 const DURATION_WARNING_LEAD_MS = 2 * 60 * 1000;
+// A shorter cap for ONE combination: area mode in a browser without
+// chrome.tabCapture (Firefox). There the selected area can't be cropped
+// live; recorder.ts re-encodes the whole finished recording through
+// ffmpeg.wasm after Stop, single-threaded, at well below real time, with the
+// output held in memory. Everything else about a long recording is bounded
+// now (it is streamed to disk as it is recorded), but that step's time and
+// memory still grow with every recorded minute, so this mode gets a
+// tighter limit rather than a save that can outlast the recording. Chrome's
+// area mode crops live in the offscreen document and keeps the general cap.
+const AREA_POST_CROP_MAX_DURATION_MS = 10 * 60 * 1000;
+
+function maxRecordingDurationMs(): number {
+  const postCropArea = !!state.recordingRect && (!HAS_TAB_CAPTURE || !HAS_OFFSCREEN);
+  return postCropArea ? AREA_POST_CROP_MAX_DURATION_MS : MAX_RECORDING_DURATION_MS;
+}
 let durationCapTimer: ReturnType<typeof setTimeout> | null = null;
+// A setTimeout alone does not survive this service worker being unloaded,
+// which Chrome does about 30 seconds after the popup closes — on a long
+// recording the cap would simply never fire. The alarm does survive; the
+// timer is kept next to it because it is exact to the second.
+const DURATION_CAP_ALARM = "screenrec-duration-cap";
 
 function clearDurationCapTimer(): void {
   if (durationCapTimer) {
     clearTimeout(durationCapTimer);
     durationCapTimer = null;
   }
+  chrome.alarms?.clear(DURATION_CAP_ALARM).catch(() => {});
 }
+
+function enforceDurationCap(): void {
+  console.error(`ScreenRec: recording reached the ${maxRecordingDurationMs() / 60000}-minute cap — stopping and saving automatically`);
+  stopRecording().catch((e) => console.error("ScreenRec: auto-stop at duration cap failed", e));
+}
+
+// (Re)schedules the cap from the recording's real start time when it is
+// known, so calling this again — after a service worker restart, or once
+// the Firefox recorder window reports the actual start — never extends it.
+function scheduleDurationCap(): void {
+  clearDurationCapTimer();
+  const deadline = (state.recordingStartedAt ?? Date.now()) + maxRecordingDurationMs();
+  const remaining = Math.max(0, deadline - Date.now());
+  durationCapTimer = setTimeout(() => {
+    durationCapTimer = null;
+    enforceDurationCap();
+  }, remaining);
+  try {
+    chrome.alarms?.create(DURATION_CAP_ALARM, { when: deadline });
+  } catch (e) {
+    console.error("ScreenRec: could not schedule the duration-cap alarm", e);
+  }
+}
+
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name !== DURATION_CAP_ALARM) return;
+  stateReady.then(() => {
+    if (state.isRecording && !state.isSaving) enforceDurationCap();
+  });
+});
 
 const stateReady = chrome.storage.session
   .get<Partial<RecordingState>>(Object.keys(DEFAULT_STATE))
   .then((stored) => {
     state = { ...DEFAULT_STATE, ...stored };
+    if (state.isRecording && !state.isSaving) scheduleDurationCap();
   })
   .catch(() => {});
 
@@ -188,7 +290,9 @@ const stateReady = chrome.storage.session
 // own comment in blob-db.ts for why this matters especially on Firefox,
 // where this background page can stay alive — and accumulating these —
 // for a whole long browsing session).
-purgeStaleBlobRecords().catch(() => {});
+getPendingSaveIds()
+  .then((pending) => purgeStaleBlobRecords(pending))
+  .catch(() => {});
 
 async function setState(partial: Partial<RecordingState>): Promise<void> {
   state = { ...state, ...partial };
@@ -206,13 +310,8 @@ async function setState(partial: Partial<RecordingState>): Promise<void> {
   // enough to fire only once per recording) — and cleared the instant it
   // flips to false, so a stale timer from an earlier, already-finished
   // recording can never fire against a later, unrelated one.
-  if (partial.isRecording === true) {
-    clearDurationCapTimer();
-    durationCapTimer = setTimeout(() => {
-      durationCapTimer = null;
-      console.error(`ScreenRec: recording reached the ${MAX_RECORDING_DURATION_MS / 60000}-minute cap — stopping and saving automatically`);
-      stopRecording().catch((e) => console.error("ScreenRec: auto-stop at duration cap failed", e));
-    }, MAX_RECORDING_DURATION_MS);
+  if (partial.isRecording === true || (state.isRecording && partial.recordingStartedAt)) {
+    scheduleDurationCap();
   } else if (partial.isRecording === false) {
     clearDurationCapTimer();
   }
@@ -297,6 +396,7 @@ async function resetRecordingState(): Promise<void> {
     recordingDpr: null,
     savingProgress: null,
     annotationOverlayTabId: null,
+    activeRecId: null,
   });
   for (const id of new Set([tabId, overlayTabId])) {
     if (id == null) continue;
@@ -1193,20 +1293,23 @@ async function guardActiveTab(): Promise<chrome.tabs.Tab | null> {
 
 // ---------- Offscreen document (recording + clipboard) ----------
 
-async function ensureOffscreenDocument(): Promise<boolean> {
+async function offscreenDocumentExists(): Promise<boolean> {
   if (!HAS_OFFSCREEN) return false;
-  let alreadyExists = false;
   try {
-    if (chrome.offscreen.hasDocument) {
-      alreadyExists = await chrome.offscreen.hasDocument();
-    } else if (chrome.runtime.getContexts) {
+    if (chrome.offscreen.hasDocument) return await chrome.offscreen.hasDocument();
+    if (chrome.runtime.getContexts) {
       const existing = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
-      alreadyExists = !!(existing && existing.length > 0);
+      return !!(existing && existing.length > 0);
     }
   } catch {
-    alreadyExists = false;
+    /* treated as "no" */
   }
-  if (alreadyExists) return true;
+  return false;
+}
+
+async function ensureOffscreenDocument(): Promise<boolean> {
+  if (!HAS_OFFSCREEN) return false;
+  if (await offscreenDocumentExists()) return true;
 
   const reasonSets: chrome.offscreen.Reason[][] = [
     ["USER_MEDIA", "DISPLAY_MEDIA"],
@@ -1770,13 +1873,48 @@ async function handleFullPageAnnotationSave(tab?: chrome.tabs.Tab): Promise<void
 // hand off to in the first place — one less place for the handoff itself
 // to silently fail, which an earlier investigation suggests
 // happened here at least once.)
-async function saveRecordingBlobViaHelper(blobId: string, filename: string, mode: string): Promise<void> {
+function armSaveWatchdog(blobId: string, recovered: boolean): void {
+  const previous = pendingSaveWatchdogs.get(blobId);
+  if (previous) clearTimeout(previous.timer);
+  const timer = setTimeout(() => {
+    (async () => {
+      if (!pendingSaveWatchdogs.has(blobId)) return; // SAVE_RECORDING_RESULT already arrived
+      pendingSaveWatchdogs.delete(blobId);
+      await setSavePending(blobId, false);
+      console.error(
+        "ScreenRec: save-helper gave no sign of life for",
+        SAVE_WATCHDOG_MS / 1000,
+        "s, blobId",
+        blobId,
+        "— the helper window likely never loaded/ran, or the download call itself hung. Treating this as a failed save."
+      );
+      // The recording itself is deliberately NOT deleted here any more: it
+      // is still in IndexedDB, and recoverOrphanRecordings() gets a bounded
+      // number of further attempts at saving it (RECOVERY_MAX_ATTEMPTS)
+      // before it is given up on.
+      await notify("errorTitle", "errorTitle");
+      if (!recovered) {
+        await resetRecordingState();
+        await updateBadge();
+        await closeOffscreenDocumentIfIdle();
+      }
+    })().catch((e) => console.error("ScreenRec: save watchdog handler itself failed", e));
+  }, SAVE_WATCHDOG_MS);
+  pendingSaveWatchdogs.set(blobId, { timer, recovered });
+}
+
+async function saveRecordingBlobViaHelper(blobId: string, filename: string, mode: string, recovered = false): Promise<void> {
   try {
     const helperUrl = chrome.runtime.getURL(
       `save-helper.html?blobId=${encodeURIComponent(blobId)}` +
         `&filename=${encodeURIComponent(filename)}` +
-        `&mode=${encodeURIComponent(mode || "unknown")}`
+        `&mode=${encodeURIComponent(mode || "unknown")}` +
+        (recovered ? "&recovered=1" : "")
     );
+    // Before the window exists, so nothing that looks at "is a save in
+    // flight?" (the recorder window's own onRemoved, recovery, the stale-blob
+    // purge) can run in the gap and decide this recording was abandoned.
+    await setSavePending(blobId, true);
     if (HAS_OFFSCREEN) {
       // Chrome path — unchanged from before.
       try {
@@ -1795,32 +1933,126 @@ async function saveRecordingBlobViaHelper(blobId: string, filename: string, mode
       // suspected of silently never loading on this browser.
       await chrome.windows.create({ url: helperUrl, type: "popup", focused: false, width: 200, height: 100 });
     }
-    const watchdog = setTimeout(() => {
-      (async () => {
-        if (!pendingSaveWatchdogs.has(blobId)) return; // SAVE_RECORDING_RESULT already arrived
-        pendingSaveWatchdogs.delete(blobId);
-        console.error(
-          "ScreenRec: save-helper never reported back for blobId",
-          blobId,
-          "— the helper window likely never loaded/ran, or the download call itself hung. Treating this as a failed save."
-        );
-        await deleteBlobRecord(blobId).catch(() => {});
-        await notify("errorTitle", "errorTitle");
-        await resetRecordingState();
-        await updateBadge();
-        await closeOffscreenDocumentIfIdle();
-      })().catch((e) => console.error("ScreenRec: save watchdog handler itself failed", e));
-    }, SAVE_WATCHDOG_MS);
-    pendingSaveWatchdogs.set(blobId, watchdog);
+    armSaveWatchdog(blobId, recovered);
   } catch (e) {
     console.error("ScreenRec: failed to open save helper", e);
-    await deleteBlobRecord(blobId);
+    await setSavePending(blobId, false);
     await notify("errorTitle", "errorTitle");
-    await resetRecordingState();
-    await updateBadge();
-    await closeOffscreenDocumentIfIdle();
+    if (!recovered) {
+      await resetRecordingState();
+      await updateBadge();
+      await closeOffscreenDocumentIfIdle();
+    }
   }
 }
+
+// ---------- Recovering a recording whose page died ----------
+//
+// offscreen.ts and recorder.ts write the recording to IndexedDB while it
+// runs (blob-db.ts's ChunkWriter). If the page doing the recording goes away
+// before it could hand the result over — a crash, running out of memory in
+// the ffmpeg crop step, the recorder window being closed, the browser
+// exiting — those pieces are still there. This finds them and saves each as
+// "ScreenRec-recovered-<start time>", so the worst case for a long recording
+// is a file that ends a couple of seconds early instead of no file at all.
+const RECOVERY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const RECOVERY_MAX_ATTEMPTS = 2;
+// A live recording writes a piece every ~2s; anything written this recently
+// may still belong to a recorder this worker doesn't know about, so it is
+// left alone for now.
+const RECOVERY_FRESH_WRITE_MS = 15000;
+const RECOVERY_ATTEMPTS_KEY = "recoveryAttempts";
+let recoveryInFlight = false;
+
+async function isRecorderHostAlive(): Promise<boolean> {
+  if (activeFrameStitch || frameStitchPendingSave) return true;
+  if (state.recorderWindowId != null) {
+    try {
+      await chrome.windows.get(state.recorderWindowId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return await offscreenDocumentExists();
+}
+
+async function recoverOrphanRecordings(hostKnownDead = false): Promise<void> {
+  if (recoveryInFlight) return;
+  recoveryInFlight = true;
+  try {
+    await stateReady;
+    // Never while a recording is running or being saved: its pieces are in
+    // the same store, and "recovering" them would save a partial file and
+    // delete the pieces out from under it.
+    if (state.isRecording || state.isSaving) return;
+    const sessions = await listChunkSessions();
+    const stored = await chrome.storage.local.get<Record<string, Record<string, number>>>([RECOVERY_ATTEMPTS_KEY]);
+    const attempts: Record<string, number> = { ...(stored[RECOVERY_ATTEMPTS_KEY] || {}) };
+    const pending = await getPendingSaveIds();
+    for (const session of sessions) {
+      if (pending.includes(session.recId)) continue;
+      const age = Date.now() - session.lastWriteAt;
+      if (!hostKnownDead && age < RECOVERY_FRESH_WRITE_MS) continue;
+      const tried = attempts[session.recId] || 0;
+      if (age > RECOVERY_MAX_AGE_MS || tried >= RECOVERY_MAX_ATTEMPTS) {
+        console.error("ScreenRec: giving up on leftover recording", session.recId, { ageMs: age, attempts: tried });
+        await deleteRecordingData(session.recId);
+        delete attempts[session.recId];
+        continue;
+      }
+      attempts[session.recId] = tried + 1;
+      await chrome.storage.local.set({ [RECOVERY_ATTEMPTS_KEY]: attempts });
+      const ext = extensionForMimeType(session.mimeType);
+      const filename = timestampName(ext, new Date(session.startedAt || session.lastWriteAt), "ScreenRec-recovered-");
+      console.error("ScreenRec: recovering an interrupted recording", session.recId, "as", filename);
+      await saveRecordingBlobViaHelper(session.recId, filename, session.mode || "unknown", true);
+    }
+    const live = new Set(sessions.map((s) => s.recId));
+    let pruned = false;
+    for (const id of Object.keys(attempts)) {
+      if (!live.has(id)) {
+        delete attempts[id];
+        pruned = true;
+      }
+    }
+    if (pruned) await chrome.storage.local.set({ [RECOVERY_ATTEMPTS_KEY]: attempts });
+  } catch (e) {
+    console.error("ScreenRec: recovery of interrupted recordings failed", e);
+  } finally {
+    recoveryInFlight = false;
+  }
+}
+
+// `state` says a recording is running (or saving), but is the page that is
+// supposed to be doing it still there? An offscreen document that crashed
+// sends no message and fires no event, so without this check the popup
+// would show "Stop recording" / "Saving…" for ever.
+let lastHostCheckAt = 0;
+async function checkRecorderHostAlive(): Promise<void> {
+  if (!state.isRecording && !state.isSaving) return;
+  if (Date.now() - lastHostCheckAt < 5000) return;
+  lastHostCheckAt = Date.now();
+  if ((await getPendingSaveIds()).length > 0) return; // a save-helper window owns this now
+  if (await isRecorderHostAlive()) return;
+  // Re-read after the awaits above: a normal stop may have finished meanwhile.
+  if (!state.isRecording && !state.isSaving) return;
+  console.error("ScreenRec: the recording page is gone while a recording was still marked active — resetting and recovering what was written to disk");
+  await resetRecordingState();
+  await updateBadge();
+  await recoverOrphanRecordings(true);
+}
+
+stateReady.then(async () => {
+  // A save that was in flight when this worker was unloaded: its helper
+  // window may still be at work, so give it a fresh watchdog rather than
+  // none at all.
+  for (const id of await getPendingSaveIds()) {
+    if (!pendingSaveWatchdogs.has(id)) armSaveWatchdog(id, !state.isSaving);
+  }
+  await checkRecorderHostAlive();
+  await recoverOrphanRecordings();
+});
 
 // Used only by the frame-stitch recording path (Firefox area mode): that
 // whole recording already runs inside background.ts, which on
@@ -2497,6 +2729,10 @@ async function beginTabRecording(
       viewportWidth: viewportWidth || null,
       viewportHeight: viewportHeight || null,
       mode: rect ? "area" : "tab",
+      // offscreen.ts cannot read chrome.storage itself — see its own
+      // requestedBitrate comment.
+      videoBitsPerSecond: await getVideoBitrate(),
+      preferMp4: (await getPreferredVideoFormat()) === "mp4",
     });
 
     // Area recordings get a live drawing/annotation overlay (pen + text)
@@ -2580,11 +2816,15 @@ async function openRecorderWindowFallback({
       pendingRectViewportH: viewportHeight || null,
     });
   }
+  // recorder.html is laid out for a fixed 420x320 window; the accessibility
+  // text-size setting enlarges its content, so the window grows with it.
+  const { a11yTextSize = "normal" } = await chrome.storage.local.get<{ a11yTextSize?: TextSizePref }>(["a11yTextSize"]);
+  const uiScale = TEXT_SIZE_SCALE[a11yTextSize] || 1;
   const win = await chrome.windows.create({
     url: chrome.runtime.getURL(`recorder.html?mode=${mode}&audio=${audio ? 1 : 0}`),
     type: "popup",
-    width: 420,
-    height: 320,
+    width: Math.round(420 * uiScale),
+    height: Math.round(320 * uiScale),
     focused: true,
   });
   await setState({
@@ -2800,6 +3040,10 @@ chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.Messa
     await stateReady;
     switch (message.type) {
       case "GET_STATE": {
+        // Polled once a second by an open popup/side panel, which makes it
+        // a cheap place to notice a recording page that died (throttled
+        // inside; deliberately not awaited).
+        checkRecorderHostAlive().catch((e) => console.error("ScreenRec: recorder liveness check failed", e));
         respond({
           isRecording: state.isRecording,
           isSaving: state.isSaving,
@@ -2814,7 +3058,7 @@ chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.Messa
           // app.ts) so the popup/side panel can show a countdown warning
           // before the cap auto-stops the recording — see
           // MAX_RECORDING_DURATION_MS's own comment above.
-          maxRecordingDurationMs: MAX_RECORDING_DURATION_MS,
+          maxRecordingDurationMs: maxRecordingDurationMs(),
           durationWarningLeadMs: DURATION_WARNING_LEAD_MS,
         });
         break;
@@ -2930,7 +3174,11 @@ chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.Messa
         break;
       }
       case "OFFSCREEN_RECORDING_STARTED": {
-        await setState({ isRecording: true, recordingStartedAt: Date.now() });
+        await setState({
+          isRecording: true,
+          recordingStartedAt: Date.now(),
+          activeRecId: typeof message.recId === "string" ? message.recId : null,
+        });
         await updateBadge();
         respond({ ok: true });
         break;
@@ -2943,7 +3191,10 @@ chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.Messa
         // clicked "Start sharing" inside it and picked a source. recorder.ts
         // sends this once MediaRecorder.start() has genuinely run, which is
         // the first time there's a real elapsed time to show — stamp it now.
-        await setState({ recordingStartedAt: Date.now() });
+        await setState({
+          recordingStartedAt: Date.now(),
+          activeRecId: typeof message.recId === "string" ? message.recId : null,
+        });
         respond({ ok: true });
         break;
       }
@@ -2997,13 +3248,50 @@ chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.Messa
         respond({ ok: true });
         break;
       }
+      case "SAVE_RECORDING_PROGRESS": {
+        // save-helper.html's heartbeat while the browser writes the file.
+        // `progress` is bytesReceived/totalBytes of the download itself.
+        if (message.blobId) {
+          const recovered = !!message.recovered;
+          armSaveWatchdog(message.blobId, recovered);
+          if (!recovered && state.isSaving && typeof message.progress === "number") {
+            const progress = Math.min(1, Math.max(0, message.progress));
+            // Skip no-op writes: this arrives about once a second and each
+            // setState() is a storage write plus a broadcast.
+            if (state.savingProgress == null || Math.abs(state.savingProgress - progress) >= 0.01) {
+              await setState({ savingProgress: progress });
+            }
+          }
+        }
+        respond({ ok: true });
+        break;
+      }
       case "SAVE_RECORDING_RESULT": {
         if (message.blobId) {
           const watchdog = pendingSaveWatchdogs.get(message.blobId);
           if (watchdog) {
-            clearTimeout(watchdog);
+            clearTimeout(watchdog.timer);
             pendingSaveWatchdogs.delete(message.blobId);
           }
+          await setSavePending(message.blobId, false);
+        }
+        if (message.recovered) {
+          // A recovered leftover, saved independently of whatever recording
+          // may be running now: report it, and leave `state` alone.
+          if (message.ok) {
+            await appendLogEntry({
+              downloadId: message.downloadId,
+              type: "video",
+              filename: message.filename,
+              timestamp: Date.now(),
+              mode: message.mode,
+            });
+            await notify("recordingSavedTitle", "recordingSavedMsg");
+          } else {
+            console.error("ScreenRec: recovering an interrupted recording failed —", message.detail);
+          }
+          respond({ ok: true });
+          break;
         }
         if (message.ok) {
           await appendLogEntry({
@@ -3135,6 +3423,11 @@ chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.Messa
         await clearAreaSelectionState();
         await resetRecordingState();
         await updateBadge();
+        if (message.reason === "no_data" || message.reason === "setup_failed") {
+          // The recorder gave up, but may have written part (or all) of the
+          // recording to disk before it did — save that rather than lose it.
+          await recoverOrphanRecordings(true);
+        }
         respond({ ok: true });
         break;
       }
@@ -3182,8 +3475,22 @@ chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.Messa
 chrome.windows.onRemoved.addListener(async (windowId) => {
   await stateReady;
   if (windowId === state.recorderWindowId) {
+    // The recorder window closes itself about a second after handing a
+    // finished recording to save-helper.html, i.e. while that save is still
+    // running. Resetting here used to drop the "Saving…" state early; now
+    // that a save lasts until the file is really written, it would do so
+    // for most of a long recording's save. The save's own result (or its
+    // watchdog) resets the state instead.
+    if (state.isSaving && (await getPendingSaveIds()).length > 0) {
+      await setState({ recorderWindowId: null });
+      return;
+    }
     await resetRecordingState();
     await updateBadge();
+    // Closed with the window's own X (or it crashed, e.g. out of memory
+    // while cropping) rather than through Stop/Cancel: whatever it had
+    // already written to disk is saved as a recovered file.
+    await recoverOrphanRecordings(true);
   }
 });
 
@@ -3301,8 +3608,27 @@ if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
+chrome.runtime.onInstalled.addListener(async (details) => {
   await stateReady;
   await updateBadge();
+  // First-run onboarding (accessibility settings, then a short tour of the
+  // window) lives in the popup/side panel itself — see onboarding.ts. It
+  // shows the first time that UI is opened unless `onboardingDone` is set.
+  try {
+    const { onboardingDone } = await chrome.storage.local.get<{ onboardingDone?: boolean }>(["onboardingDone"]);
+    if (details.reason === "update" && onboardingDone === undefined) {
+      // Someone who already uses the extension is not a first-time user;
+      // the tour stays available from Settings.
+      await chrome.storage.local.set({ onboardingDone: true });
+    } else if (details.reason === "install" && !onboardingDone) {
+      // Best effort: open the popup right away so the onboarding is the
+      // first thing seen. Not every browser allows this without a click
+      // (Firefox does not); there it simply shows on the first open.
+      await chrome.action.openPopup?.();
+    }
+  } catch (e) {
+    // Expected wherever a click is required; not an error.
+    console.log("ScreenRec: popup not opened automatically for first-run onboarding:", String(e));
+  }
 });
 

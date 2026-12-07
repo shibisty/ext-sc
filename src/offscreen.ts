@@ -12,7 +12,7 @@
 //      relays it to us over a local WebRTC loopback connection (a common
 //      pattern for MV3 extensions) so recording survives the popup closing.
 
-import { storeBlobRecord } from "./lib/blob-db.js";
+import { storeWholeAsChunk, deleteChunks, ChunkWriter, newRecordingId } from "./lib/blob-db.js";
 import {
   pickSupportedMimeTypeInBrowser,
   pickSupportedVideoOnlyMimeTypeInBrowser,
@@ -30,7 +30,17 @@ interface CropStream extends MediaStream {
 }
 
 let mediaRecorder: MediaRecorder | null = null;
-let recordedChunks: Blob[] = [];
+// The recording is written to IndexedDB while it runs (see blob-db.ts's
+// "Streaming a recording to disk" section) instead of being held in an
+// in-memory array until Stop.
+let chunkWriter: ChunkWriter | null = null;
+// chrome.storage does not exist in an offscreen document (chrome.runtime is
+// the only extension API available here), so the quality/format settings
+// can't be read from this page: getVideoBitrate()/getPreferredVideoFormat()
+// always fell back to their defaults here. Whoever starts the recording
+// (background.ts or the popup) reads the two settings and sends them along.
+let requestedBitrate: number | null | undefined;
+let requestedPreferMp4: boolean | undefined;
 let activeStream: CropStream | MediaStream | null = null; // the stream actually fed to MediaRecorder
 let rawInputStream: MediaStream | null = null; // original (uncropped) stream, kept to stop tracks
 let cropTimer: ReturnType<typeof setTimeout> | null = null;
@@ -312,19 +322,24 @@ async function beginRecording(stream: MediaStream, { rect, dpr, viewportWidth, v
     // to the getDisplayMedia() path.
     const liveAudioTracks = activeStream.getAudioTracks().filter((tr) => tr.readyState === "live");
     const hasLiveAudio = liveAudioTracks.length > 0;
-    const preferredFormat = await getPreferredVideoFormat();
+    const preferMp4 = requestedPreferMp4 ?? (await getPreferredVideoFormat()) === "mp4";
     const mimeType = hasLiveAudio
-      ? pickSupportedMimeTypeInBrowser(preferredFormat === "mp4")
-      : pickSupportedVideoOnlyMimeTypeInBrowser(preferredFormat === "mp4");
+      ? pickSupportedMimeTypeInBrowser(preferMp4)
+      : pickSupportedVideoOnlyMimeTypeInBrowser(preferMp4);
     currentMimeType = mimeType || "video/webm";
     const recorderOptions: MediaRecorderOptions = mimeType ? { mimeType } : {};
-    const bitrate = await getVideoBitrate();
+    const bitrate = requestedBitrate !== undefined ? requestedBitrate : await getVideoBitrate();
     if (bitrate) recorderOptions.videoBitsPerSecond = bitrate;
 
-    recordedChunks = [];
+    const writer = new ChunkWriter(newRecordingId(), {
+      mimeType: currentMimeType,
+      mode: currentMode,
+      startedAt: Date.now(),
+    });
+    chunkWriter = writer;
     mediaRecorder = new MediaRecorder(activeStream, recorderOptions);
     mediaRecorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+      if (e.data && e.data.size > 0) writer.append(e.data);
     };
     mediaRecorder.onerror = (event) => {
       console.error("ScreenRec: MediaRecorder error", (event as unknown as { error?: unknown }).error || event);
@@ -337,7 +352,7 @@ async function beginRecording(stream: MediaStream, { rect, dpr, viewportWidth, v
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) videoTrack.addEventListener("ended", () => stopRecording());
 
-    send("OFFSCREEN_RECORDING_STARTED", {});
+    send("OFFSCREEN_RECORDING_STARTED", { recId: writer.recId });
   } catch (e) {
     console.error("ScreenRec: beginRecording failed", e);
     const message = e instanceof Error ? e.message : String(e);
@@ -376,16 +391,28 @@ function stopRecording(): void {
 }
 
 async function onRecorderStopped(): Promise<void> {
+  const writer = chunkWriter;
+  chunkWriter = null;
   try {
-    const totalSize = recordedChunks.reduce((sum, c) => sum + c.size, 0);
-    if (recordedChunks.length > 0 && totalSize > 0) {
+    const { parts, onDisk } = writer ? await writer.finish() : { parts: [] as Blob[], onDisk: false };
+    const totalSize = parts.reduce((sum, c) => sum + c.size, 0);
+    if (writer && totalSize > 0) {
       const ext = extensionForMimeType(currentMimeType);
-      const blob = new Blob(recordedChunks, { type: currentMimeType });
-      const blobId = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      // Handing the raw Blob to background.js via IndexedDB (not through
-      // runtime.sendMessage, which caps out at 64MiB and would fail on any
-      // recording more than a few minutes long).
-      await storeBlobRecord(blobId, { blob, createdAt: Date.now() });
+      // Normally the whole recording is already in IndexedDB under the
+      // writer's own id and save-helper.html reads it from there — no second
+      // copy, no single giant Blob built in this page. Only if a write
+      // failed mid-recording (onDisk false) is the old path used: one Blob,
+      // stored whole.
+      let blobId = writer.recId;
+      if (!onDisk) {
+        blobId = `${writer.recId}-full`;
+        await storeWholeAsChunk(blobId, new Blob(parts, { type: currentMimeType }), {
+          mimeType: currentMimeType,
+          mode: currentMode,
+          startedAt: Date.now(),
+        });
+        await deleteChunks(writer.recId);
+      }
       // Mirrors recorder.ts's cropDebugTag: only area-mode recordings can
       // stall this way (see cropStallTag's declaration), and only when a
       // stall actually happened this recording — leaves every other
@@ -401,7 +428,7 @@ async function onRecorderStopped(): Promise<void> {
         mode: currentMode,
       });
     } else {
-      console.error("ScreenRec: no recorded data (chunks:", recordedChunks.length, "totalSize:", totalSize, ")");
+      console.error("ScreenRec: no recorded data (pieces:", parts.length, "totalSize:", totalSize, ")");
       send("OFFSCREEN_RECORDING_ERROR", { detail: "no_data" });
     }
   } catch (e) {
@@ -424,7 +451,6 @@ async function onRecorderStopped(): Promise<void> {
     detachedTabAudioTracks.forEach((t) => t.stop());
     detachedTabAudioTracks = [];
     mediaRecorder = null;
-    recordedChunks = [];
     activeStream = null;
     rawInputStream = null;
   }
@@ -440,12 +466,26 @@ interface StartTabCaptureMessage {
   mode?: RecordingMode;
   viewportWidth?: number;
   viewportHeight?: number;
+  videoBitsPerSecond?: number | null;
+  preferMp4?: boolean;
 }
 
 // Chrome's legacy `mandatory` getUserMedia constraint shape (chromeMediaSource)
 // isn't part of the standard MediaTrackConstraints type, hence `any` here.
-async function startTabCapture({ streamId, audio, rect, dpr, mode, viewportWidth, viewportHeight }: StartTabCaptureMessage): Promise<void> {
+async function startTabCapture({
+  streamId,
+  audio,
+  rect,
+  dpr,
+  mode,
+  viewportWidth,
+  viewportHeight,
+  videoBitsPerSecond,
+  preferMp4,
+}: StartTabCaptureMessage): Promise<void> {
   currentMode = mode || (rect ? "area" : "tab");
+  requestedBitrate = videoBitsPerSecond;
+  requestedPreferMp4 = preferMp4;
   try {
     const videoConstraint: any = {
       mandatory: {
@@ -532,7 +572,11 @@ async function startTabCapture({ streamId, audio, rect, dpr, mode, viewportWidth
     await beginRecording(stream, { rect, dpr, viewportWidth, viewportHeight });
   } catch (e) {
     console.error(e);
-    send("OFFSCREEN_RECORDING_ERROR", {});
+    // With the reason, so background's log says why capture didn't start
+    // instead of "unknown reason" (getUserMedia rejects with a DOMException,
+    // which is not an Error instance).
+    const detail = e instanceof DOMException || e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    send("OFFSCREEN_RECORDING_ERROR", { detail });
   }
 }
 
@@ -566,8 +610,20 @@ function stopAudioMonitor(): void {
 // appear) and relays it here over a local loopback WebRTC connection so
 // recording continues after the popup window closes.
 
-async function handleRelayOffer({ sdp, withAudio }: { sdp: RTCSessionDescriptionInit; withAudio?: boolean }): Promise<void> {
+async function handleRelayOffer({
+  sdp,
+  withAudio,
+  videoBitsPerSecond,
+  preferMp4,
+}: {
+  sdp: RTCSessionDescriptionInit;
+  withAudio?: boolean;
+  videoBitsPerSecond?: number | null;
+  preferMp4?: boolean;
+}): Promise<void> {
   currentMode = "screen";
+  requestedBitrate = videoBitsPerSecond;
+  requestedPreferMp4 = preferMp4;
   relayPC = new RTCPeerConnection();
   const remoteStream = new MediaStream();
 

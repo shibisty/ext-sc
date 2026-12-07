@@ -41,7 +41,7 @@ declare namespace chrome {
       function removeListener(callback: MessageListener): void;
     }
     namespace onInstalled {
-      function addListener(callback: () => void | Promise<void>): void;
+      function addListener(callback: (details: { reason: string }) => void | Promise<void>): void;
     }
   }
 
@@ -91,6 +91,7 @@ declare namespace chrome {
       focused?: boolean;
     }
     function getCurrent(): Promise<Window>;
+    function get(windowId: number): Promise<Window>;
     function getAll(): Promise<Window[]>;
     function create(properties: {
       url?: string;
@@ -111,6 +112,9 @@ declare namespace chrome {
       id: number;
       state?: "in_progress" | "interrupted" | "complete";
       exists?: boolean;
+      bytesReceived?: number;
+      totalBytes?: number;
+      error?: string;
     }
     function download(options: { url: string; filename: string; saveAs?: boolean }): Promise<number>;
     function search(query: { id: number }): Promise<DownloadItem[]>;
@@ -130,6 +134,19 @@ declare namespace chrome {
   namespace action {
     function setBadgeBackgroundColor(details: { color: string }): Promise<void>;
     function setBadgeText(details: { text: string }): Promise<void>;
+    // Not callable without a user gesture in every browser — always guard.
+    const openPopup: (() => Promise<void>) | undefined;
+  }
+
+  namespace alarms {
+    interface Alarm {
+      name: string;
+    }
+    function create(name: string, info: { when?: number; delayInMinutes?: number }): void;
+    function clear(name: string): Promise<boolean>;
+    namespace onAlarm {
+      function addListener(callback: (alarm: Alarm) => void): void;
+    }
   }
 
   namespace scripting {

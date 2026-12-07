@@ -3,8 +3,9 @@
 // saving the resulting webm file. This is the Firefox fallback path (no
 // chrome.offscreen support there) — see ARCHITECTURE.md.
 
-import { resolveLang, applyI18n, applyTheme, applyDirection, t, SettingsStore } from "./i18n.js";
-import { storeBlobRecord } from "./lib/blob-db.js";
+import { resolveLang, applyI18n, applyTheme, applyA11y, applyDirection, t, SettingsStore } from "./i18n.js";
+import { storeWholeAsChunk, deleteChunks, ChunkWriter, newRecordingId, type ChunkMeta } from "./lib/blob-db.js";
+import { downloadBlobAndWait } from "./lib/download.js";
 import {
   pickSupportedMimeTypeInBrowser,
   pickSupportedVideoOnlyMimeTypeInBrowser,
@@ -36,12 +37,21 @@ const previewEl = document.getElementById("preview") as HTMLVideoElement;
 const startBtn = document.getElementById("startBtn") as HTMLButtonElement;
 const stopBtn = document.getElementById("stopBtn") as HTMLButtonElement;
 const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
+const skipCropBtn = document.getElementById("skipCropBtn") as HTMLButtonElement | null;
 
 let lang = resolveLang("auto");
 let displayStream: MediaStream | null = null;
 let recordStream: MediaStream | null = null; // stream actually fed into MediaRecorder
 let recorder: MediaRecorder | null = null;
-let chunks: Blob[] = [];
+// The recording is written to IndexedDB while it runs (see blob-db.ts's
+// "Streaming a recording to disk" section) instead of being held in an
+// in-memory array until Stop; `chunkCount` only feeds the diagnostics that
+// used to print `chunks.length`.
+let chunkWriter: ChunkWriter | null = null;
+let chunkCount = 0;
+// Set while the ffmpeg crop step runs; calling it abandons the crop and
+// saves the recording uncropped (the "Save without cropping" button).
+let skipCrop: (() => void) | null = null;
 let startedAt = 0;
 let timerHandle: ReturnType<typeof setInterval> | null = null;
 let finished = false;
@@ -181,8 +191,9 @@ async function init(): Promise<void> {
   lang = resolveLang(storedLang);
   applyI18n(document, lang);
   applyDirection(lang);
-  const { theme } = await SettingsStore.get();
-  applyTheme(theme);
+  const settings = await SettingsStore.get();
+  applyTheme(settings.theme);
+  applyA11y(settings);
 
   // Area-mode recordings only come out right if the person picks *this*
   // tab (the one they just selected a region on) in the browser's own
@@ -258,7 +269,7 @@ async function beginSharing(): Promise<void> {
   // long after being granted.
   videoTrack.addEventListener("ended", () => {
     logToBackground(
-      `shared video track 'ended' fired ${Date.now() - grantedAt}ms after grant — recorderStartedOk=${recorderStartedOk} chunks=${chunks.length} readyState=${videoTrack.readyState}`
+      `shared video track 'ended' fired ${Date.now() - grantedAt}ms after grant — recorderStartedOk=${recorderStartedOk} chunks=${chunkCount} readyState=${videoTrack.readyState}`
     );
     finalize("track_ended");
   });
@@ -382,7 +393,9 @@ async function beginSharing(): Promise<void> {
     if (bitrate) recorderOptions.videoBitsPerSecond = bitrate;
 
     recorder = new MediaRecorder(recordStream, recorderOptions);
-    chunks = [];
+    const writer = new ChunkWriter(newRecordingId(), { mimeType: currentMimeType, mode, startedAt: Date.now() });
+    chunkWriter = writer;
+    chunkCount = 0;
     let dataEventCount = 0;
     let dataEventBytesTotal = 0;
     recorder.ondataavailable = (e) => {
@@ -393,10 +406,21 @@ async function beginSharing(): Promise<void> {
       // visibility into whether ondataavailable ever fired at all before
       // then — this line makes that directly observable instead of
       // inferred from the final count.
-      logToBackground(
-        `ondataavailable #${dataEventCount}: size=${e.data?.size || 0} (running total=${dataEventBytesTotal}) ${Date.now() - recorderStartMs}ms after recorder.start()`
-      );
-      if (e.data && e.data.size > 0) chunks.push(e.data);
+      //
+      // ...but not literally every time for the whole recording: at four
+      // events a second that was ~2400 cross-page messages (and console
+      // lines kept alive in the background page) per ten minutes. The first
+      // few settle "did it ever fire", after that one line in 40 (~10s)
+      // still shows the running total.
+      if (dataEventCount <= 5 || dataEventCount % 40 === 0) {
+        logToBackground(
+          `ondataavailable #${dataEventCount}: size=${e.data?.size || 0} (running total=${dataEventBytesTotal}) ${Date.now() - recorderStartMs}ms after recorder.start()`
+        );
+      }
+      if (e.data && e.data.size > 0) {
+        chunkCount++;
+        writer.append(e.data);
+      }
     };
     recorder.onerror = (event) => {
       // MediaRecorder moves to "inactive" and fires both "error" and "stop"
@@ -445,6 +469,7 @@ async function beginSharing(): Promise<void> {
     probeCanvas.width = 8;
     probeCanvas.height = 8;
     const probeCtx = probeCanvas.getContext("2d", { willReadFrequently: true });
+    let probeCount = 0;
     let lastPixelChecksum: number | null = null;
     let pixelChecksumChangedEver = false;
 
@@ -468,6 +493,10 @@ async function beginSharing(): Promise<void> {
       } catch (err) {
         pixelChecksum = `error: ${String(err)}`;
       }
+      // Every probe for the first 30s (when a recording that isn't getting
+      // frames shows it), then one in 15 (every 30s) for the rest.
+      probeCount++;
+      if (probeCount > 15 && probeCount % 15 !== 0) return;
       logToBackground(
         `frame probe @ ${Date.now() - recorderStartMs}ms: recorder.state=${recorder ? recorder.state : "null"} ` +
           `videoTrack.readyState=${videoTrack.readyState} videoTrack.muted=${videoTrack.muted} ` +
@@ -487,7 +516,9 @@ async function beginSharing(): Promise<void> {
     // recording actually started, instead of when this window was first
     // opened (which is when background.ts has to start it, so Cancel/Stop
     // work even before the person has clicked "Start sharing" above).
-    chrome.runtime.sendMessage({ target: "background", type: "RECORDING_ACTUALLY_STARTED" }).catch(() => {});
+    chrome.runtime
+      .sendMessage({ target: "background", type: "RECORDING_ACTUALLY_STARTED", recId: writer.recId })
+      .catch(() => {});
   } catch (e) {
     logToBackground(`recorder setup failed (mode=${mode}): ${String(e)}`);
     statusEl.textContent = t("recorderErrorNoData", lang);
@@ -1145,10 +1176,18 @@ async function cropRecordedBlobWithFfmpeg(blob: Blob, rect: Rect, mimeType: stri
     const approxDurationSec = Math.max(0.1, (Date.now() - recorderStartMs) / 1000);
     const FFMPEG_TIME_RE = /time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/;
     let onAborted: (() => void) | null = null;
+    let lastProgressLogAt = 0;
     ffmpeg.on("log", ({ message }: { message: string }) => {
-      logToBackground(`ffmpeg: ${message}`);
       if (onAborted && typeof message === "string" && message.includes("Aborted()")) onAborted();
       const timeMatch = typeof message === "string" ? message.match(FFMPEG_TIME_RE) : null;
+      // ffmpeg prints a "frame=… time=…" status line about twice a second
+      // for the whole encode; on a long recording that is thousands of
+      // lines. Everything else is forwarded as before, status lines once
+      // every 10s.
+      if (!timeMatch || Date.now() - lastProgressLogAt > 10000) {
+        if (timeMatch) lastProgressLogAt = Date.now();
+        logToBackground(`ffmpeg: ${message}`);
+      }
       if (timeMatch) {
         lastActivityAt = Date.now();
         const elapsedSec = Number(timeMatch[1]) * 3600 + Number(timeMatch[2]) * 60 + Number(timeMatch[3]);
@@ -1165,7 +1204,30 @@ async function cropRecordedBlobWithFfmpeg(blob: Blob, rect: Rect, mimeType: stri
     const ext = extensionForMimeType(mimeType) || "webm";
     const inputName = `input.${ext}`;
     const outputName = `output.${ext}`;
-    await ffmpeg.writeFile(inputName, await fetchFile(blob));
+    // writeFile() copies the whole recording into ffmpeg's in-memory file
+    // system — on top of the copy fetchFile() makes first, and of the output
+    // that then grows next to it, all inside one WASM heap. For a short clip
+    // that is nothing; for a long recording it is the difference between
+    // finishing and running out of memory. A large input is therefore
+    // mounted read-only straight from the Blob instead (WORKERFS reads it
+    // from disk on demand, nothing is copied). Small inputs keep the
+    // writeFile() path every earlier fix in this function was tested on;
+    // if mounting isn't available or fails, so does a large one.
+    const MOUNT_INPUT_ABOVE_BYTES = 200 * 1024 * 1024;
+    let inputPath = inputName;
+    if (blob.size > MOUNT_INPUT_ABOVE_BYTES) {
+      try {
+        await ffmpeg.createDir("/in");
+        const mounted = await ffmpeg.mount("WORKERFS", { blobs: [{ name: inputName, data: blob }] }, "/in");
+        if (!mounted) throw new Error("WORKERFS is not available in this ffmpeg-core build");
+        inputPath = `/in/${inputName}`;
+        logToBackground(`cropRecordedBlobWithFfmpeg(): large input (${blob.size} bytes) mounted via WORKERFS instead of copied`);
+      } catch (mountErr) {
+        logToBackground(`cropRecordedBlobWithFfmpeg(): mounting the input failed (${String(mountErr)}) — copying it instead`);
+        inputPath = inputName;
+      }
+    }
+    if (inputPath === inputName) await ffmpeg.writeFile(inputName, await fetchFile(blob));
     lastActivityAt = Date.now();
 
     // For webm, stream-COPY the audio instead of re-encoding it through
@@ -1259,14 +1321,29 @@ async function cropRecordedBlobWithFfmpeg(blob: Blob, rect: Rect, mimeType: stri
     // run outright on `Aborted()`, `aborted`/`stalled` winning the race is
     // treated as "unclear" rather than "failed", and the code falls
     // through to actually check the output file before deciding.
+    // A fourth participant: the person choosing not to wait. Re-encoding in
+    // WASM runs well below real time, so cropping a long recording can take
+    // longer than the recording itself; "Save without cropping" (shown by
+    // onRecorderStopped() for exactly this step) ends the wait and keeps the
+    // full, uncropped recording. Unlike `stalled`/`aborted` this is never
+    // "unclear": the output file is not looked at afterwards.
+    let skippedByUser = false;
+    const skipped = new Promise<never>((_, reject) => {
+      skipCrop = () => {
+        skippedByUser = true;
+        reject(new Error("crop skipped by the user"));
+      };
+    });
     let raceError: unknown = null;
     try {
       await Promise.race([
-        ffmpeg.exec(["-i", inputName, "-vf", `crop=${w}:${h}:${x}:${y}`, ...codecArgs, outputName]),
+        ffmpeg.exec(["-i", inputPath, "-vf", `crop=${w}:${h}:${x}:${y}`, ...codecArgs, outputName]),
         stalled,
         aborted,
+        skipped,
       ]);
     } catch (err) {
+      if (skippedByUser) throw err;
       raceError = err;
       logToBackground(
         `cropRecordedBlobWithFfmpeg(): exec() did not settle cleanly (${String(err)}) — checking whether the output file is usable anyway before giving up on the crop`
@@ -1274,6 +1351,7 @@ async function cropRecordedBlobWithFfmpeg(blob: Blob, rect: Rect, mimeType: stri
     } finally {
       if (stallWatchdog) clearInterval(stallWatchdog);
       onAborted = null;
+      skipCrop = null;
     }
 
     // Left untyped (ffmpeg's own module is loaded via untyped dynamic
@@ -1303,6 +1381,13 @@ async function cropRecordedBlobWithFfmpeg(blob: Blob, rect: Rect, mimeType: stri
     }
     const croppedBlob = new Blob([data], { type: mimeType });
     logToBackground(`cropRecordedBlobWithFfmpeg(): done, outputBytes=${croppedBlob.size}`);
+    // The worker (and the whole WASM heap, input and output included) has no
+    // further use; without this it stayed alive until the window closed.
+    try {
+      ffmpeg.terminate?.();
+    } catch {
+      /* best effort */
+    }
     return croppedBlob.size > 0 ? croppedBlob : null;
   } catch (err) {
     logToBackground(`cropRecordedBlobWithFfmpeg() FAILED — will save the UNCROPPED raw recording instead: ${String(err)}`);
@@ -1331,7 +1416,7 @@ async function finalize(reason = "unknown"): Promise<void> {
   if (finished) return;
   finished = true;
   logToBackground(
-    `finalize() called (reason=${reason}) recorder=${recorder ? recorder.state : "null"} recorderStartedOk=${recorderStartedOk} chunks=${chunks.length} elapsedSinceRecorderStart=${recorderStartedOk ? Date.now() - recorderStartMs : "n/a"}ms`
+    `finalize() called (reason=${reason}) recorder=${recorder ? recorder.state : "null"} recorderStartedOk=${recorderStartedOk} chunks=${chunkCount} elapsedSinceRecorderStart=${recorderStartedOk ? Date.now() - recorderStartMs : "n/a"}ms`
   );
   // Tell the popup/sidepanel *right now*, before anything async below (the
   // MediaRecorder stop()->onstop round trip, then the save-helper.html
@@ -1382,45 +1467,88 @@ async function onRecorderStopped(): Promise<void> {
   // branch below turns this off, so the error message actually stays on
   // screen long enough to read/report instead of vanishing with it.
   let shouldAutoClose = true;
+  const writer = chunkWriter;
+  chunkWriter = null;
   try {
-    if (chunks.length > 0) {
+    const { parts, onDisk } = writer ? await writer.finish() : { parts: [] as Blob[], onDisk: false };
+    const totalBytes = parts.reduce((sum, p) => sum + p.size, 0);
+    if (writer && totalBytes > 0) {
       const ext = extensionForMimeType(currentMimeType);
-      let blob = new Blob(chunks, { type: currentMimeType });
+      const meta: ChunkMeta = { mimeType: currentMimeType, mode, startedAt: recorderStartMs || Date.now() };
+      // Normally the whole recording is already in IndexedDB under the
+      // writer's id and save-helper.html reads it from there. A separate
+      // "finished" copy (`finished`, stored under its own id) only exists
+      // when there is something other than those pieces to save: the cropped
+      // result, or a recording part of which had to stay in memory.
+      let blobId = writer.recId;
+      let finished: Blob | null = onDisk ? null : new Blob(parts, { type: currentMimeType });
 
       if (mode === "area" && areaCropRect) {
         statusEl.textContent = t("recorderCropping", lang);
-        const cropped = await cropRecordedBlobWithFfmpeg(blob, areaCropRect, currentMimeType);
+        if (skipCropBtn) skipCropBtn.hidden = false;
+        const cropped = await cropRecordedBlobWithFfmpeg(
+          finished ?? new Blob(parts, { type: currentMimeType }),
+          areaCropRect,
+          currentMimeType
+        );
+        if (skipCropBtn) skipCropBtn.hidden = true;
         if (cropped) {
-          blob = cropped;
+          finished = cropped;
         }
         // cropRecordedBlobWithFfmpeg() already logged the reason on failure;
-        // falling through and saving the original `blob` (uncropped) means a
-        // bug in the new ffmpeg integration costs the user a wrong crop, not
-        // the whole recording.
+        // falling through and saving the original recording (uncropped)
+        // means a bug in the ffmpeg integration costs the user a wrong crop,
+        // not the whole recording.
       }
 
-      const blobId = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      await storeBlobRecord(blobId, { blob, createdAt: Date.now() });
-      statusEl.textContent = t("recorderDone", lang);
-      // Append the crop diagnosis (cropDebugTag) right into the saved
-      // filename for area-mode recordings, so it survives however the file
-      // reaches us (upload here, a screenshot of the downloads list,
-      // anything) without depending on a console log at all. Only letters/
-      // digits/hyphen/underscore/"x" by construction (see cropDebugTag's
-      // assignments above), so no extra sanitizing is needed before it goes
-      // into a filename.
+      // Same filename rule as before: the crop diagnosis (cropDebugTag) goes
+      // right into the saved filename for area-mode recordings, so it
+      // survives however the file reaches us without depending on a console
+      // log. Only letters/digits/hyphen/underscore/"x" by construction, so
+      // no extra sanitizing is needed.
       const baseFilename = timestampName(ext, new Date(), "ScreenRec-");
       const filename =
         mode === "area" && cropDebugTag
           ? baseFilename.replace(new RegExp(`\\.${ext}$`), `_dbg-${cropDebugTag}.${ext}`)
           : baseFilename;
-      await chrome.runtime.sendMessage({
-        target: "background",
-        type: "SAVE_RECORDING_BLOB",
-        blobId,
-        filename,
-        mode,
-      });
+
+      let savedDirectly = false;
+      if (finished) {
+        const finishedId = `${writer.recId}-out`;
+        try {
+          await storeWholeAsChunk(finishedId, finished, meta);
+          // Only now: until the finished copy is safely stored, the raw
+          // pieces are what recovery would fall back to.
+          await deleteChunks(writer.recId);
+          blobId = finishedId;
+        } catch (storeErr) {
+          logToBackground(`could not store the finished recording for the save step (${String(storeErr)})`);
+          if (!onDisk) {
+            // Nothing usable on disk and no room to put it there — this
+            // page has both a Blob URL and chrome.downloads, so save from
+            // here and keep the window open until the file is written.
+            statusEl.textContent = t("videoSaving", lang);
+            const outcome = await downloadBlobAndWait(finished, filename);
+            if (!outcome.ok) throw new Error(outcome.detail || "direct download failed");
+            savedDirectly = true;
+          }
+          // onDisk: the raw pieces are intact — save those (uncropped).
+        }
+      }
+
+      statusEl.textContent = t("recorderDone", lang);
+      if (savedDirectly) {
+        await deleteChunks(writer.recId);
+        await chrome.runtime.sendMessage({ target: "background", type: "RECORDING_FINISHED" });
+      } else {
+        await chrome.runtime.sendMessage({
+          target: "background",
+          type: "SAVE_RECORDING_BLOB",
+          blobId,
+          filename,
+          mode,
+        });
+      }
     } else if (recorderStartedOk) {
       // recorder.start() genuinely ran (the user saw the timer/preview) but
       // stop() produced zero bytes of data — a real failure, not someone
@@ -1449,6 +1577,18 @@ async function onRecorderStopped(): Promise<void> {
       logToBackground("finishing via the silent user_cancelled path — recorder never started (see the logs above for why)");
       await chrome.runtime.sendMessage({ target: "background", type: "RECORDING_CANCELLED", reason: "user_cancelled" });
     }
+  } catch (e) {
+    // Used to be unhandled: the window then closed itself a second later
+    // with nothing saved and nothing said. Whatever was written to disk is
+    // still there (background's recovery saves it), so keep the window open
+    // with the error visible and report it.
+    logToBackground(`onRecorderStopped() failed: ${String(e)}`);
+    statusEl.textContent = t("recorderErrorNoData", lang);
+    statusEl.style.color = "#e04343";
+    shouldAutoClose = false;
+    await chrome.runtime
+      .sendMessage({ target: "background", type: "RECORDING_CANCELLED", reason: "setup_failed" })
+      .catch(() => {});
   } finally {
     // Release the mic-mixing graph (closes the AudioContext, stops the
     // getUserMedia() mic stream) before stopping the original tab-audio
@@ -1471,6 +1611,10 @@ async function onRecorderStopped(): Promise<void> {
 }
 
 stopBtn.addEventListener("click", () => finalize("stop_clicked"));
+skipCropBtn?.addEventListener("click", () => {
+  skipCropBtn.hidden = true;
+  skipCrop?.();
+});
 cancelBtn.addEventListener("click", async () => {
   finished = true;
   // Same reasoning as the top of finalize() above: freeze the popup/
@@ -1480,10 +1624,15 @@ cancelBtn.addEventListener("click", async () => {
   if (timerHandle) clearInterval(timerHandle);
   if (frameProbeHandle) clearInterval(frameProbeHandle);
   if (recorder && recorder.state !== "inactive") {
-    chunks = []; // discard
+    // Discard: nothing of a cancelled recording is to be kept, including
+    // what was already written to disk (otherwise background's recovery
+    // would "rescue" it as a file a moment later).
+    const cancelledWriter = chunkWriter;
+    chunkWriter = null;
     const finishCancel = async () => {
       if (cancelHandled) return; // onstop already fired and handled it, or the grace timer already did
       cancelHandled = true;
+      await cancelledWriter?.discard();
       await chrome.runtime.sendMessage({ target: "background", type: "RECORDING_CANCELLED", reason: "user_cancelled" });
       window.close();
     };

@@ -2,6 +2,8 @@
 // Supports "auto" (follow browser language / OS color scheme) plus the full
 // SUPPORTED_LANGS list below.
 
+import { extraString, type ExtraStringKey } from "./i18n-extra.js";
+
 // The full set of 54 supported locale codes, spelled exactly the way this
 // file names its region variants below — en_GB/en_US, es_419, pt_BR/pt_PT,
 // zh_CN/zh_TW use an underscore, matching chrome.i18n's own locale-folder
@@ -6162,7 +6164,7 @@ const STRINGS = {
   },
 } as const satisfies Record<Lang, Record<string, string>>;
 
-export type StringKey = keyof typeof STRINGS.en;
+export type StringKey = keyof typeof STRINGS.en | ExtraStringKey;
 
 /** Resolves an "auto"/concrete-language preference to a concrete Lang. */
 export function resolveLang(pref: LangPref): Lang {
@@ -6181,7 +6183,12 @@ export function t(key: StringKey, lang: Lang): string {
   // `en` — see the langAr..langZhTW block above and its comment). The
   // runtime fallback below does the real work: a key missing from `dict`
   // (e.g. a locale's own langXX entry) falls through to STRINGS.en[key].
-  return (dict as Record<string, string>)[key] || STRINGS.en[key] || key;
+  return (
+    (dict as Record<string, string>)[key] ||
+    extraString(key, lang) ||
+    (STRINGS.en as Record<string, string>)[key] ||
+    key
+  );
 }
 
 /** Applies translations to any element with data-i18n / data-i18n-title attributes. */
@@ -6193,7 +6200,12 @@ export function applyI18n(root: ParentNode | null, lang: Lang): void {
   });
   scope.querySelectorAll<HTMLElement>("[data-i18n-title]").forEach((el) => {
     const key = el.getAttribute("data-i18n-title") as StringKey | null;
-    if (key) el.title = t(key, lang);
+    if (key) {
+      el.title = t(key, lang);
+      // These are the icon-only buttons (a glyph, no words); a tooltip alone
+      // is not read out reliably, so give them the same text as their name.
+      el.setAttribute("aria-label", el.title);
+    }
   });
 }
 
@@ -6205,6 +6217,41 @@ export function resolveTheme(pref: ThemePref): "light" | "dark" {
 
 export function applyTheme(pref: ThemePref): void {
   document.documentElement.setAttribute("data-theme", resolveTheme(pref));
+}
+
+export type TextSizePref = "normal" | "large" | "xlarge";
+
+// How much each text-size step enlarges the UI. theme.css applies the same
+// factors (as `zoom`, since every size in the stylesheets is in px);
+// background.ts uses them to size the recorder window to match.
+export const TEXT_SIZE_SCALE: Record<TextSizePref, number> = { normal: 1, large: 1.15, xlarge: 1.3 };
+
+export interface A11ySettings {
+  a11yTextSize: TextSizePref;
+  a11yHighContrast: boolean;
+  a11yReduceMotion: boolean;
+}
+
+/**
+ * Applies the accessibility settings to this page as attributes on <html>,
+ * which theme.css styles. Contrast and motion are "the setting OR the
+ * system preference": someone who already asked their OS for more contrast
+ * or less motion gets it here without finding a second switch. Called next
+ * to applyTheme() at every entry point (app.ts, recorder.ts, log.ts).
+ */
+export function applyA11y(settings: A11ySettings): void {
+  const root = document.documentElement;
+  const systemPrefers = (query: string): boolean =>
+    typeof window.matchMedia === "function" && window.matchMedia(query).matches;
+  root.setAttribute("data-a11y-text", settings.a11yTextSize in TEXT_SIZE_SCALE ? settings.a11yTextSize : "normal");
+  root.setAttribute(
+    "data-contrast",
+    settings.a11yHighContrast || systemPrefers("(prefers-contrast: more)") ? "high" : "normal"
+  );
+  root.setAttribute(
+    "data-motion",
+    settings.a11yReduceMotion || systemPrefers("(prefers-reduced-motion: reduce)") ? "reduce" : "normal"
+  );
 }
 
 /**
@@ -6243,6 +6290,9 @@ export interface Settings {
   // to other modes, not the default-on behavior.
   screenshotDrawToolEnabled: boolean;
   videoDrawToolEnabled: boolean;
+  a11yTextSize: TextSizePref;
+  a11yHighContrast: boolean;
+  a11yReduceMotion: boolean;
 }
 
 /** Small settings store shared by all extension pages. */
@@ -6253,14 +6303,17 @@ export const SettingsStore = {
       autoClipboard = true, videoQuality = "auto", lastUiTab = "video",
       videoFormat = "webm", screenshotFormat = "png",
       screenshotDrawToolEnabled = true, videoDrawToolEnabled = true,
+      a11yTextSize = "normal", a11yHighContrast = false, a11yReduceMotion = false,
     } = await chrome.storage.local.get<Partial<Settings>>([
       "theme", "lang", "lastMode", "lastAudio", "autoClipboard", "videoQuality",
       "lastUiTab", "videoFormat", "screenshotFormat",
       "screenshotDrawToolEnabled", "videoDrawToolEnabled",
+      "a11yTextSize", "a11yHighContrast", "a11yReduceMotion",
     ]);
     return {
       theme, lang, lastMode, lastAudio, autoClipboard, videoQuality, lastUiTab, videoFormat, screenshotFormat,
       screenshotDrawToolEnabled, videoDrawToolEnabled,
+      a11yTextSize, a11yHighContrast, a11yReduceMotion,
     };
   },
   async set(partial: Partial<Settings>): Promise<void> {
